@@ -149,8 +149,11 @@ async function handleRequest(req, env, deployPlatform, clientIp) {
   const explicitToken = firstPart === globals.token || (globals.adminToken && firstPart === globals.adminToken)
     ? firstPart
     : "";
+  // Entryway TV 版会随机生成 LogVar Token 后缀；默认 TOKEN 时接受任意 Token 前缀（其后必须是已知 API 路径）
+  const isAnyTokenApi = isDefaultToken && parts.length > 1 && !knownApiPaths.includes(firstPart) && knownApiPaths.includes(parts[1]);
 
-  globals.currentToken = 
+  globals.currentToken =
+    isAnyTokenApi ? globals.token :
     isValidToken ? firstPart :
     isDefaultToken && (firstPart === "87654321" || knownApiPaths.includes(firstPart)) ? 
       (firstPart === "87654321" ? firstPart : "87654321") :
@@ -158,7 +161,7 @@ async function handleRequest(req, env, deployPlatform, clientIp) {
 
   // 自定义 TOKEN 时收藏接口必须显式携带 token；默认 TOKEN=87654321 时保持无 token 兼容。
   // FAVORITE_REQUIRE_ADMIN 开启后，无论 TOKEN 是否为默认值，都只能使用 ADMIN_TOKEN。
-  const tokenlessPath = explicitToken ? "/" + parts.slice(1).join("/") : path;
+  const tokenlessPath = (explicitToken || isAnyTokenApi) ? "/" + parts.slice(1).join("/") : path;
   const requestTrace = currentTrace();
   if (requestTrace) {
     requestTrace.path = tokenlessPath;
@@ -299,7 +302,7 @@ async function handleRequest(req, env, deployPlatform, clientIp) {
   if (globals.token === "87654321") {
     if (parts.length > 0) {
       // 如果第一段是正确的默认 token
-      if (parts[0] === "87654321" || parts[0] === globals.adminToken) {
+      if (parts[0] === "87654321" || parts[0] === globals.adminToken || isAnyTokenApi) {
         // 移除 token，继续处理
         path = "/" + parts.slice(1).join("/");
       } else if (!knownApiPaths.includes(parts[0])) {
