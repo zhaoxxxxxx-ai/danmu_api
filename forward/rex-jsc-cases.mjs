@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 
 export const liveCases = [
-  { source: 'bilibili', scope: 'full-chain', title: '国王排名', platform: 'bilibili1' },
+  // 选 26 集全部「永久免费」（无会员/限免角标）的番剧：未配置 BILIBILI_COOKIE 时 seg.so
+  // 仍返回真实弹幕，live 用例不会因样本变成付费番剧而失败。
+  { source: 'bilibili', scope: 'full-chain', title: '圣斗士星矢 THE LOST CANVAS 冥王神话', platform: 'bilibili1' },
   { source: 'hongguo', scope: 'full-chain', title: '持械入宋', platform: 'hongguo' },
   { source: '360', scope: 'search', title: '火影忍者' },
   { source: 'vod', scope: 'search', title: '庆余年', requires: ['VOD_SERVERS'], skipReason: '按测试策略跳过 VOD 源，不发送网络请求' },
@@ -10,6 +12,8 @@ export const liveCases = [
   { source: 'renren', scope: 'full-chain', title: '瑞克和莫蒂', platform: 'renren' },
   { source: 'dandan', scope: 'full-chain', title: '葬送的芙莉莲', platform: 'dandan', requires: ['DANDANPLAY_ACCOUNT', 'DANDANPLAY_PASSWORD'] },
   { source: 'animeko', scope: 'full-chain', title: '葬送的芙莉莲', platform: 'animeko', maxEpisodes: 3 },
+  { source: 'lanerc', scope: 'full-chain', title: '葬送的芙莉莲', platform: 'lanerc', maxEpisodes: 3 },
+  { source: '5dm', scope: 'full-chain', title: '沉默魔女的秘密', platform: '5dm', maxEpisodes: 3 },
   { source: 'custom', scope: 'full-chain', title: '庆余年', platform: 'custom', requires: ['CUSTOM_SOURCE_API_URL'] },
   { source: 'tencent', scope: 'full-chain', title: '子夜归', platform: 'qq' },
   { source: 'iqiyi', scope: 'full-chain', title: '赴山海', platform: 'qiyi' },
@@ -25,6 +29,8 @@ export const liveCases = [
   { source: 'bahamut', scope: 'full-chain', title: '胆大党', platform: 'bahamut' },
   { source: 'other', scope: 'unsupported', skipReason: '按测试策略跳过第三方弹幕服务器；该源无搜索/详情入口，不适用全链路测试' },
   { source: 'local', scope: 'unsupported', skipReason: 'Forward bundle 不包含服务端本地弹幕存储；由默认离线测试覆盖' },
+  { source: 'dongmanguo', scope: 'unsupported', skipReason: 'Forward widget 不含 esdk-v3 加密传输与 node:crypto，动漫共和国源由服务端链路与离线测试覆盖' },
+  { source: 'jcy', scope: 'unsupported', skipReason: 'Forward widget 不含 esdk-v3 加密传输与 node:crypto，囧次元源由服务端链路与离线测试覆盖' },
 ];
 
 export function selectLiveCases(selection = 'all') {
@@ -56,6 +62,8 @@ export function prepareLiveCase(entry, env = {}) {
     params.proxyUrl = env.PROXY_URL.trim();
   }
   const missing = (entry.requires || []).filter(key => !env[key]?.trim());
+  const liveLink = env[`REX_JSC_LINK_${entry.source.toUpperCase()}`]?.trim();
+  if (liveLink) params.link = liveLink;
   return {
     probeSegments: 3,
     maxSegments: 6,

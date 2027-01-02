@@ -3,7 +3,10 @@ import { recordConfigEffect } from './pipeline-trace.js';
 import { log as baseLog } from './log-util.js';
 import { addAnime } from './cache-util.js';
 import { simplized } from '../utils/zh-util.js';
-import { stripNonTitleChars, convertChineseNumber } from '../utils/common-util.js';
+import { stripNonTitleChars, convertChineseNumber, getDubVersionLabel, LANG_CN_MANDARIN, LANG_CN_CANTONESE, LANG_CN_TAIWANESE, LANG_CN_HONGKONG, LANG_CN_SUBTITLE, LANG_JP_SOURCE } from '../utils/common-util.js';
+import { platformKey, sourceKey } from './platform-util.js';
+import { alignSourcesLite } from './dan-any-process.js';
+import { applyOffset } from './offset-util.js';
 
 // ==============================================================================
 //  源合并处理工具 (merge-util.js)
@@ -125,27 +128,10 @@ function log(level, ...args) {
 // ==============================================================================
 
 /**
- * 中文配音与字幕标识词表：按语言分组，语言识别正则与配音版本标识共用
+ * 中文配音来源正则：语言词表由 common-util 提供，此处仅按分组组合
  * @constant {string}
  */
-const LANG_CN_MANDARIN  = '普通[话話]|[国國][语語]|中文配音|中配|中文';
-const LANG_CN_CANTONESE = '[粤粵][语語]配音|[粤粵]配|[粤粵][语語]';
-const LANG_CN_TAIWANESE = '[台臺]配|[台臺][语語]';
-const LANG_CN_HONGKONG  = '港配|港[语語]';
-const LANG_CN_SUBTITLE  = '字幕|助[听聽]';
 const LANG_CN_SOURCE    = `${LANG_CN_MANDARIN}|${LANG_CN_CANTONESE}|${LANG_CN_TAIWANESE}|${LANG_CN_HONGKONG}|${LANG_CN_SUBTITLE}`;
-
-/**
- * 日文配音与原始音轨标识词表：JP 系列正则共用
- * @constant {string}
- */
-const LANG_JP_SOURCE = '日[语語]|日配|原版|原[声聲]';
-
-/**
- * 日文配音版本标识：配音版本标识不含原始音轨
- * @constant {string}
- */
-const LANG_JP_DUB = '日[语語]配音|日配';
 
 /**
  * 正则表达式中央仓库
@@ -218,7 +204,7 @@ const RegexStore = {
         SEASON_MATCH:        /(?:^|\s)(?:第|S)\s*(\d+)\s*[季S]/i,
         NUM_STRATEGY_A:      /(?:第|s)\s*(\d+)\s*[季s]\s*(?:第|ep|e)\s*(\d+)/i,
         NUM_STRATEGY_B:      /(?:ep|e|vol|episode|chapter|no|part|第)\s*(\d+(\.\d+)?)(?:\s*[话話集])?(?!\s*[季期部])/i,
-        NUM_STRATEGY_C:      /(?:^|\s)(?:第)?(\d+(\.\d+)?)(?:话|集|\s|$)/,
+        NUM_STRATEGY_C:      /(?:^|\s|[》」』）)】])(?:第)?(\d+(\.\d+)?)(?:话|集|\s|$|(?![季期部])[\u4e00-\u9fa5])/,
         DANDAN_IGNORE:       /^[SC]\d+/i,
         MAP_EXCLUDE_KEYWORDS:/(?:^|\s)(?:PV|OP|ED|SP|Special|Drama|OAD|OVA|Opening|Ending|特番|特典|Behind\s+the\s+Scenes|Making|Interview)(?:\s|$|[:：])/i,
         SINK_TITLE_STRICT:   /^(?:S\d+|C\d+|SP\d*|OP\d*|ED\d*|PV\d*|Trailers?|Interview|Making|特番|特典)(?:\s|$|[:：.\-]|\u3000)/i
@@ -316,6 +302,17 @@ const SpecialSeriesRegistry = [
 // ==============================================================================
 
 /**
+ * 提取集标题开头的【】标签内容
+ * 集标题标签携带平台标识（如【bilibili1】【qq】，见 ALLOWED_PLATFORMS），供标签判重与合并标签拼接使用
+ * @param {string} title - 集标题
+ * @returns {string} 开头标签内容，无开头【】标签时返回空字符串
+ */
+function extractLeadTitleTag(title) {
+    const match = String(title || '').match(/^【([^】]+)】/);
+    return match ? match[1].trim() : '';
+}
+
+/**
  * 转义正则表达式特殊字符
  * 防止动态构建正则时注入危险字符
  * @param {string} string - 原始字符串
@@ -407,10 +404,18 @@ function normalizeTitleForEngine(title) {
     return normTitle;
 }
 
-// 同一标题在集数对齐与候选比对中会被反复清洗，按原文缓存结果
+// 同一标题在集数对齐与候选比对中会被反复清洗，按原文缓存结果；
+// 请求携带的标题集合不设上界，超限清空避免缓存随长期运行无限增长
 const cleanTextCache = new Map();
+const CLEAN_TEXT_CACHE_MAX = 2000;
 // 相似度比对中同一集标题会随偏移枚举被反复比较，按原文缓存清洗结果
 const similarityTitleCache = new Map();
+const SIMILARITY_TITLE_CACHE_MAX = 2000;
+
+function putBoundedCache(cache, maxSize, key, value) {
+    if (cache.size >= maxSize) cache.clear();
+    cache.set(key, value);
+}
 
 /**
  * 通用文本清洗
@@ -447,7 +452,7 @@ export function cleanText(text) {
     clean = clean.replace(RegexStore.Clean.PUNCTUATION, ' ');
     clean = clean.replace(/{{DOT}}/g, '.');
     const result = clean.replace(RegexStore.Clean.WHITESPACE, ' ').toLowerCase().trim();
-    cleanTextCache.set(text, result);
+    putBoundedCache(cleanTextCache, CLEAN_TEXT_CACHE_MAX, text, result);
     return result;
 }
 
@@ -485,7 +490,7 @@ function cleanTitleForSimilarity(text) {
     clean = clean.replace(RegexStore.Clean.LONE_VER_CHAR,       '');
     clean = clean.replace(RegexStore.Clean.NON_ALPHANUM_CN,     '');
     const result = clean.toLowerCase();
-    similarityTitleCache.set(text, result);
+    putBoundedCache(similarityTitleCache, SIMILARITY_TITLE_CACHE_MAX, text, result);
     return result;
 }
 
@@ -814,31 +819,6 @@ function getContentCategory(title, typeDesc, source) {
     return 'UNKNOWN';
 }
 
-
-/**
- * 配音版本标识及其正则：由中文与日文的配音标识词表构成
- * @constant {Array<{label:string, regex:RegExp}>}
- */
-const LANG_DUB_LABELS = [
-    { label: '国语', source: LANG_CN_MANDARIN },
-    { label: '粤语', source: `${LANG_CN_CANTONESE}|${LANG_CN_HONGKONG}` },
-    { label: '台配', source: LANG_CN_TAIWANESE },
-    { label: '日语', source: LANG_JP_DUB },
-].map(({ label, source }) => ({ label, regex: new RegExp(source) }));
-
-/**
- * 配音版本标识：同一主源对同一配音版本只并入一条结果
- * 标识按配音语言归一（普通话与国语同为国语，港配与粤语同为粤语），字幕与助听标识不计入
- * @param {string} title - 条目标题
- * @returns {string|null} 配音版本标识，无配音标识时为 null
- */
-function getDubVersionLabel(title) {
-    const text = String(title || '');
-    for (const { label, regex } of LANG_DUB_LABELS) {
-        if (regex.test(text)) return label;
-    }
-    return null;
-}
 
 /**
  * 标题是否含配音标识：按中文配音标识词表判定，含国语与粤语的通配写法
@@ -1713,7 +1693,9 @@ function createNewLink(item, sourceName) {
         if (!/^https?:\/\//i.test(newUrl)) newUrl = `${sourceName}:${newUrl}`;
     }
     let displayTitle = rawTitle;
-    if (!displayTitle.includes(`【${sourceName}】`)) displayTitle = `【${sourceName}】 ${displayTitle}`;
+    // 开头【】标签携带平台标识（如【bilibili1】对应 bilibili 源），还原出的源名与目标来源一致时保留原标题
+    const leadTag = extractLeadTitleTag(displayTitle);
+    if (!leadTag || sourceKey(leadTag) !== sourceName) displayTitle = `【${sourceName}】 ${displayTitle}`;
     return { title: displayTitle, url: newUrl, name: rawTitle };
 }
 
@@ -2548,9 +2530,9 @@ export function mergeLinkEntry(targetLink, sourceLink, secSource, currentPrimary
 
     let title = targetLink.title;
     if (title) {
-        let sLabel = secSource;
-        const sMatch = String(sourceLink.title || '').match(/^【([^】\d]+)(?:\d*)】/);
-        if (sMatch) sLabel = sMatch[1].trim();
+        // 集标题标签使用平台标识口径：副源自带标签优先，无标签时由源名换算平台名
+        let sLabel = extractLeadTitleTag(sourceLink.title);
+        if (!sLabel) sLabel = platformKey(secSource);
         title = title.replace(/^【([^】]+)】/, (m, content) => `【${content}${DISPLAY_CONNECTOR}${sLabel}】`);
     }
     return { url, title };
@@ -3724,51 +3706,6 @@ export async function applyMergeLogic(curAnimes, detailStore = null) {
 // ==============================================================================
 
 /**
- * 获取弹幕时间戳（秒）
- * 兼容三种格式：
- *   dandan  : p 字符串（"12.5,1,16777215,弹幕文本"）
- *   bilibili: t 字段（数值，单位秒）
- *   legacy  : progress 字段（毫秒）
- * @param {Object} danmu - 弹幕对象
- * @returns {number} 时间戳（秒），解析失败返回 0
- */
-function getDanmuTime(danmu) {
-    if (danmu.p && typeof danmu.p === 'string') {
-        const pTime = parseFloat(danmu.p.split(',')[0]);
-        if (!isNaN(pTime)) return pTime;
-    }
-    if (danmu.t !== undefined && danmu.t !== null) return Number(danmu.t);
-    if (typeof danmu.progress === 'number') return danmu.progress / 1000;
-    return 0;
-}
-
-/**
- * 获取弹幕文本内容
- * 兼容 dandan (m 字段) / bilibili (text 字段) / 其他 (content 字段) 格式
- * @param {Object} danmu - 弹幕对象
- * @returns {string} 文本内容，解析失败返回空字符串
- */
-function getDanmuText(danmu) {
-    if (danmu) {
-        if (typeof danmu.m       === 'string') return danmu.m;
-        if (typeof danmu.text    === 'string') return danmu.text;
-        if (typeof danmu.content === 'string') return danmu.content;
-    }
-    return '';
-}
-
-/**
- * 弹幕文本标准化
- * 移除所有标点、括号、空白字符并转小写，用于跨源弹幕匹配
- * @param {string} text - 原始文本
- * @returns {string} 标准化后的文本
- */
-function normalizeText(text) {
-    if (!text || typeof text !== 'string') return '';
-    return text.replace(/[\s.,!?"'(){}\[\]<>;:，。！？、""''（）【】《》；：~～]/g, '').toLowerCase();
-}
-
-/**
  * 弹幕列表合并工具
  * 合并两个弹幕列表并按时间戳升序排列，兼容所有已知弹幕格式
  * @param {Array} listA - 弹幕列表 A
@@ -3803,84 +3740,25 @@ export function mergeDanmakuList(listA, listB) {
  * @param {Array<string>}        realIds        - 对应的 ID 数组（仅用于日志）
  * @param {number}               [minMatchRatio=0.8]    - 最小匹配率阈值
  * @param {number}               [offsetThreshold=1]    - 最小触发偏移阈值（秒）
- * @returns {Array<Array<Object>>} 对齐后的各源弹幕数组（原地修改并返回）
+ * @returns {Array<Array<Object>>} 对齐后的各源弹幕数组（发生对齐的源替换为新数组，弹幕对象不原地改动）
  */
 export function alignSourceTimelines(results, sourceNames, realIds, minMatchRatio = 0.8, offsetThreshold = 1) {
-    const dandanIndex = sourceNames.indexOf('dandan');
-    if (dandanIndex === -1 || !results[dandanIndex]?.length) {
-        log("info", "[merge][aligntimeline] 无 dandan 源或无数据，跳过时间轴对齐");
-        return results;
-    }
-
-    const dandanList       = results[dandanIndex];
-    const dandanTotalCount = dandanList.length;
-    // 构建 dandan 弹幕文本→最早时间 的 Map（同文本取最早时间戳）
-    const dandanTextMap    = new Map();
-    dandanList.forEach(dd => {
-        const text = normalizeText(getDanmuText(dd));
-        const time = getDanmuTime(dd);
-        if (text && (!dandanTextMap.has(text) || time < dandanTextMap.get(text))) {
-            dandanTextMap.set(text, time);
-        }
-    });
-
-    results.forEach((list, idx) => {
-        const sourceName = sourceNames[idx];
-        if (sourceName === 'dandan' || !list?.length) return;
-
-        const offsetCounts = new Map();
-        const parsedCache  = [];
-        let matchCount     = 0;
-
-        // 遍历当前源，统计每个偏移量的投票数
-        list.forEach(danmu => {
-            const text = normalizeText(getDanmuText(danmu));
-            const time = getDanmuTime(danmu);
-            parsedCache.push({ danmu, time });
-            if (text && dandanTextMap.has(text)) {
-                matchCount++;
-                const offset = Math.round(time - dandanTextMap.get(text));
-                offsetCounts.set(offset, (offsetCounts.get(offset) || 0) + 1);
-            }
-        });
-
-        // 找出得票最多的偏移量
-        let bestOffset = 0, maxCount = 0;
-        offsetCounts.forEach((count, offset) => {
-            if (count > maxCount) { maxCount = count; bestOffset = offset; }
-        });
-
-        const minCount         = Math.min(dandanTotalCount, list.length);
-        const effectiveRatio   = maxCount / minCount;
-        const consensusRatio   = matchCount > 0 ? maxCount / matchCount : 0;
-
-        // 匹配率或集中度过低，跳过此次对齐
-        if ((matchCount / minCount) < minMatchRatio || effectiveRatio < 0.05 || consensusRatio < 0.15) {
-            log("info", `[merge][aligntimeline] ${sourceName}:${realIds[idx]} 匹配率或集中度过低 (有效:${(effectiveRatio * 100).toFixed(1)}%, 集中度:${(consensusRatio * 100).toFixed(1)}%)，跳过对齐`);
-            return;
-        }
-        // 偏移量低于触发阈值，无需对齐
-        if (Math.abs(bestOffset) < offsetThreshold) {
-            log("info", `[merge][aligntimeline] ${sourceName}:${realIds[idx]} 最佳偏移 ${bestOffset}s 低于阈值，无需对齐`);
-            return;
-        }
-
-        log("info", `[merge][aligntimeline] ${sourceName}:${realIds[idx]} 应用偏移 ${bestOffset}s (获 ${maxCount} 票)`);
-
-        // 将偏移量应用到该源所有弹幕（支持三种时间戳格式的原地修改）
-        parsedCache.forEach(({ danmu, time }) => {
-            const targetTime = Math.max(0, time - bestOffset);
-            if (typeof danmu.p === 'string') {
-                danmu.p = danmu.p.replace(/^[^,]+(?=,)/, targetTime.toFixed(2));
-            }
-            if (danmu.t != null) {
-                danmu.t = targetTime;
-            }
-            if (typeof danmu.progress === 'number') {
-                danmu.progress = Math.round(targetTime * 1000);
-            }
-        });
-    });
-
+  const dandanIndex = sourceNames.indexOf('dandan');
+  if (dandanIndex === -1 || !results[dandanIndex]?.length) {
+    log("info", "[merge][aligntimeline] 无 dandan 源或无数据，跳过时间轴对齐");
     return results;
+  }
+
+  const { estimates } = alignSourcesLite(results, dandanIndex, {
+    minMatchRatio,
+    offsetThresholdMs: offsetThreshold * 1000,
+  });
+  for (const estimate of estimates) {
+    const index = estimate.batchIndex;
+    if (index === dandanIndex || !estimate.applied) continue;
+    const offsetSeconds = -estimate.estimatedOffsetMs / 1000;
+    results[index] = applyOffset(results[index], offsetSeconds);
+    log("info", `[merge][aligntimeline] ${sourceNames[index]}:${realIds[index]} 应用偏移 ${Math.round(offsetSeconds)}s`);
+  }
+  return results;
 }

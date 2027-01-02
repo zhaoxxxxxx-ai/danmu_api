@@ -1,4 +1,4 @@
-import { globals } from '../configs/globals.js';
+import { globals, isLocalDeployPlatform } from '../configs/globals.js';
 import { getSearchCache, setSearchCache, updateLocalCaches, removeRelatedSearchCaches } from '../utils/cache-util.js';
 import { jsonResponse } from '../utils/http-util.js';
 import { log } from '../utils/log-util.js';
@@ -35,7 +35,7 @@ async function resolveTitleForFavorite(fileName) {
   const mapped = resolveFileTitleMapping(parsed);
   title = prepareFavoriteTitle(mapped || title);
 
-  const fileIdentity = !mapped && year && season > 0 && episode > 0 ? { title, year } : null;
+  const fileIdentity = !mapped && year && Number.isInteger(season) && season >= 0 && episode > 0 ? { title, year } : null;
   const legacyTitles = !mapped && parsed.legacyRequestTitle
     ? [...new Set([prepareFavoriteTitle(parsed.legacyRequestTitle), parsed.legacyRequestTitle])] : [];
   const existing = fileIdentity ? resolveFileFavorite(title, year, season, legacyTitles) : null;
@@ -145,7 +145,7 @@ export async function handleFavoriteAdd(req, url) {
 
     markStepActive('收藏·缓存查找');
     const cacheKey = cacheKeyFor(title, season);
-    const entry = await findSearchEntry(cacheKey, title, season, episode, url, season > 0 && episode > 0 ? year : null, fileContext?.existing);
+    const entry = await findSearchEntry(cacheKey, title, season, episode, url, Number.isInteger(season) && season >= 0 && episode > 0 ? year : null, fileContext?.existing);
     if (!entry?.results?.length) {
       phase('收藏·缓存查找', {
         status: 'miss', reason: '未找到该剧集的搜索结果，无法收藏',
@@ -205,16 +205,17 @@ export function handleFavoriteList() {
     favoriteSupportMessage: favoriteSupported
       ? ''
       : '当前云部署未配置 Redis，收藏功能不可用。请配置 UPSTASH_REDIS_REST_URL 和 UPSTASH_REDIS_REST_TOKEN 后重新部署。',
-    scheduledRefreshSupported: globals.deployPlatform === 'node',
+    // Loon 插件由 cron 脚本跑到期刷新，与 Node 的进程内定时器等价
+    scheduledRefreshSupported: isLocalDeployPlatform(),
     favorites
   });
 }
 
 export async function handleFavoriteSchedule(req) {
   const scheduleStartedAt = Date.now();
-  if (globals.deployPlatform !== 'node') {
-    traceStep('收藏·定时刷新', scheduleStartedAt, { status: 'skip', reason: '定时刷新仅支持 Node/Docker 部署' });
-    return jsonResponse({ success: false, message: '定时刷新仅支持 Node/Docker 部署' }, 501);
+  if (!isLocalDeployPlatform()) {
+    traceStep('收藏·定时刷新', scheduleStartedAt, { status: 'skip', reason: '定时刷新仅支持 Node/Docker 或 Loon 插件部署' });
+    return jsonResponse({ success: false, message: '定时刷新仅支持 Node/Docker 或 Loon 插件部署' }, 501);
   }
 
   try {

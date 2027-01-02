@@ -2,9 +2,11 @@
 
 import test from 'node:test';
 import assert from 'node:assert';
+import { brotliCompressSync } from 'node:zlib';
 import IqiyiSource from '../../sources/iqiyi.js';
 import { Globals, globals } from '../../configs/globals.js';
 import { withMockFetch, mockJsonResponse, resetSearchState } from '../helpers/context.js';
+import { probeCommentResponse } from '../../utils/log-util.js';
 
 const iqiyi = new IqiyiSource();
 const buildTitle = (epData) => iqiyi._buildEpisodeTitle(epData);
@@ -525,6 +527,35 @@ test('iqiyi movie video id falls back to the entity id when no video link is pre
   assert.strictEqual(videoId, '203472101');
 });
 
+test('iqiyi missing duration stays inconclusive during a comment probe', async () => {
+  const PLAYER_URL = 'https://www.iqiyi.com/v_missing_duration.html';
+  const fetchImpl = async (input) => {
+    const url = String(input);
+    if (url === PLAYER_URL) {
+      return {
+        ok: true,
+        status: 200,
+        url,
+        headers: new Headers({ 'content-type': 'text/html' }),
+        text: async () => '<html><title>测试剧集</title></html>',
+      };
+    }
+    if (url.startsWith('https://pcw-api.iq.com/api/decode/')) {
+      return mockJsonResponse({ code: 'A00000', data: '12345' }, url);
+    }
+    if (url.startsWith('https://pcw-api.iqiyi.com/video/video/baseinfo/')) {
+      return mockJsonResponse({ code: 'A00000', data: {} }, url);
+    }
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  const status = await probeCommentResponse(() => withMockFetch(fetchImpl, async () => {
+    await new IqiyiSource().getEpisodeDanmu(PLAYER_URL);
+    return new Response(JSON.stringify({ comments: [] }));
+  }));
+
+  assert.equal(status, 'unknown');
+});
+
 test('iqiyi search items are filtered by media type and 3d tags', () => {
   const filter = (album) => IqiyiSource.prototype._filterIqiyiSearchItem.call({}, album, '测试');
   // 外站付费播放、缺少标题与不支持的频道都不保留
@@ -554,8 +585,7 @@ test('iqiyi media id is converted to an entity id', () => {
 async function runIqiyiConcurrencyTest({ batchSize, concurrency, failIndex = -1 }) {
   Globals.init({ IQIYI_CONCURRENCY: String(concurrency) });
   const source = new IqiyiSource();
-  // brotli 解压需要真实压缩数据，用例里直接透传未压缩 payload，聚焦分批与失败统计
-  source._decompressBrotli = async (bytes) => bytes;
+  // 弹幕分片由 dan-any 解压，用例返回真实 Brotli 压缩数据
   let maxInFlight = 0;
   let inFlight = 0;
   const PLAYER_URL = `https://www.iqiyi.com/v_test_concurrency.html`;
@@ -583,7 +613,7 @@ async function runIqiyiConcurrencyTest({ batchSize, concurrency, failIndex = -1 
         }
         // 返回 XML 弹幕 payload（首字节为 '<'，命中 _parseIqiyiXmlDanmu）
         const xml = `<i><d><content>第${index}段弹幕</content><showTime>${index * 10}</showTime><color>ffffff</color><likeCount>1</likeCount></d></i>`;
-        const bytes = new TextEncoder().encode(xml);
+        const bytes = brotliCompressSync(Buffer.from(xml));
         return {
           ok: true,
           status: 200,
